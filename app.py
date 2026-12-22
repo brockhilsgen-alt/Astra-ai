@@ -284,6 +284,7 @@ st.caption(
 )
 
 rows = []
+market_frames = {}
 prices = {}
 signals = {}
 errors = []
@@ -293,6 +294,7 @@ progress = st.progress(0)
 for i, asset in enumerate(ASSETS):
     try:
         df = load_market_data(asset)
+        market_frames[asset] = df.copy()
 
         price = float(df["close"].iloc[-1])
         sig = build_signal(df)
