@@ -1,5 +1,4 @@
 import sqlite3
-import time
 import requests
 import pandas as pd
 from pathlib import Path
@@ -8,6 +7,9 @@ DB = Path(__file__).with_name("astra_paper.db")
 ASSETS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "XRPUSDT", "ADAUSDT", "DOTUSDT", "LINKUSDT"]
 STARTING_CASH = 25.0
 FEE_RATE = 0.001  # 0.10% per side assumption
+
+# Coinbase Exchange public spot candle products (USD quote).
+COINBASE_PRODUCTS = {symbol: f"{symbol[:-4]}-USD" for symbol in ASSETS}
 
 def conn():
     c = sqlite3.connect(DB, timeout=15)
@@ -30,19 +32,27 @@ def init_db():
 init_db()
 
 def load_market_data(symbol):
-    url = "https://api.binance.com/api/v3/klines"
-    params = {"symbol": symbol, "interval": "5m", "limit": 300}
-    response = requests.get(url, params=params, timeout=12)
+    if symbol not in COINBASE_PRODUCTS:
+        raise ValueError(f"Unsupported asset: {symbol}")
+    product = COINBASE_PRODUCTS[symbol]
+    url = f"https://api.exchange.coinbase.com/products/{product}/candles"
+    response = requests.get(
+        url,
+        params={"granularity": 300},
+        headers={"Accept": "application/json", "User-Agent": "ASTRA-AI-paper-trading/0.2"},
+        timeout=15,
+    )
     response.raise_for_status()
     raw = response.json()
     if not isinstance(raw, list) or len(raw) < 60:
-        raise ValueError("Insufficient candle data")
-    cols = ["open_time","open","high","low","close","volume","close_time","quote_volume",
-            "trades","taker_buy_base","taker_buy_quote","ignore"]
-    df = pd.DataFrame(raw, columns=cols)
-    for col in ["open","high","low","close","volume","quote_volume"]:
+        raise ValueError(f"Insufficient Coinbase candle data for {product}")
+    # Coinbase candle rows: [time, low, high, open, close, volume], newest first.
+    df = pd.DataFrame(raw, columns=["open_time", "low", "high", "open", "close", "volume"])
+    df = df.sort_values("open_time").reset_index(drop=True)
+    for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df.dropna()
+    df["quote_volume"] = df["volume"] * df["close"]
+    return df.dropna(subset=["open", "high", "low", "close", "volume", "quote_volume"])
 
 def build_signal(df):
     close = df["close"]
@@ -62,16 +72,20 @@ def build_signal(df):
     score = 0
     reasons = []
     if trend_up:
-        score += 30; reasons.append("short EMA above long EMA")
+        score += 30
+        reasons.append("short EMA above long EMA")
     if 45 <= rsi_now <= 68:
-        score += 25; reasons.append("RSI in constructive range")
+        score += 25
+        reasons.append("RSI in constructive range")
     if vol_ratio >= 1.2:
-        score += 20; reasons.append("volume above recent average")
+        score += 20
+        reasons.append("volume above recent average")
     if momentum > 0:
-        score += 15; reasons.append("positive short-term momentum")
+        score += 15
+        reasons.append("positive short-term momentum")
     if close.iloc[-1] > close.iloc[-2]:
-        score += 10; reasons.append("latest candle advancing")
-    # Avoid buying stretched conditions
+        score += 10
+        reasons.append("latest candle advancing")
     if rsi_now > 75:
         score = max(0, score - 25)
         reasons.append("penalty: overbought RSI")
@@ -90,7 +104,6 @@ def get_portfolio():
         p = c.execute("SELECT * FROM positions LIMIT 1").fetchone()
     equity = cash
     if p:
-        # Equity marked at entry until live price is applied in the dashboard.
         equity += p["entry_price"] * p["quantity"]
     return {"cash": cash, "equity": equity}
 
@@ -122,10 +135,7 @@ def maybe_open_position(symbol, price, risk_fraction, stop_fraction, score):
 def close_position_if_needed(symbol, price):
     with conn() as c:
         p = c.execute("SELECT * FROM positions WHERE symbol=? LIMIT 1", (symbol,)).fetchone()
-        if not p:
-            return None
-        # Basic protective stop; no take-profit rule in v0.1.
-        if price > p["stop_price"]:
+        if not p or price > p["stop_price"]:
             return None
         gross = p["quantity"] * price
         fee = gross * FEE_RATE
@@ -137,7 +147,8 @@ def close_position_if_needed(symbol, price):
         c.execute("UPDATE account SET cash=cash+? WHERE id=1", (proceeds,))
         c.execute("""INSERT INTO trades(symbol,entry_price,exit_price,quantity,pnl,return_pct,
                      reason,score,opened_at,closed_at) VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))""",
-                  (p["symbol"],p["entry_price"],price,p["quantity"],pnl,ret,"Stop loss",p["score"],p["opened_at"]))
+                  (p["symbol"], p["entry_price"], price, p["quantity"], pnl, ret,
+                   "Stop loss", p["score"], p["opened_at"]))
         c.execute("DELETE FROM positions WHERE id=?", (p["id"],))
         return {"symbol": symbol, "reason": "Stop loss"}
 
